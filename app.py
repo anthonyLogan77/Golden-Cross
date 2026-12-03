@@ -4,8 +4,10 @@ import pandas as pd
 import FinanceDataReader as fdr
 import re
 
-st.set_page_config(page_title="주식 분석기", layout="centered")
-st.title("📈 주가 추세전환 & 재무 스크리너")
+# --- 0. 페이지 설정 ---
+st.set_page_config(page_title="Golden Cross", layout="wide")
+st.title("📈 Golden Cross")
+st.caption("주가 추세전환 및 기업 펀더멘털 종합 분석 스크리너")
 
 # 세션 상태 초기화
 if 'search_results' not in st.session_state:
@@ -13,176 +15,221 @@ if 'search_results' not in st.session_state:
 if 'selected_ticker' not in st.session_state:
     st.session_state.selected_ticker = None
 
-# --- 한국 주식 전체 목록 로드 (캐싱) ---
+# --- 유틸리티 함수 ---
 @st.cache_data(ttl=3600)
 def load_korean_stocks():
     try:
-        # KRX(한국거래소) 상장 종목 전체 조회
         df = fdr.StockListing('KRX')
         return df[['Code', 'Name', 'Market']].dropna()
     except Exception:
         return pd.DataFrame()
 
+def format_number(num):
+    if pd.isna(num): return "-"
+    if isinstance(num, (int, float)):
+        if abs(num) >= 1_0000_0000_0000:
+            return f"{num/1_0000_0000_0000:.1f}조"
+        elif abs(num) >= 1_0000_0000:
+            return f"{num/1_0000_0000:.1f}억"
+        else:
+            return f"{num:,.0f}"
+    return str(num)
+
 krx_df = load_korean_stocks()
 
-# --- 1. 회사명 검색 기능 ---
-st.subheader("🔍 회사 검색")
-company_name = st.text_input("회사명을 입력하세요 (예: 삼성, Apple, Tesla)")
+# --- 1. 검색창 ---
+st.subheader("🔍 기업 검색")
+col1, col2 = st.columns([3, 1])
+with col1:
+    company_name = st.text_input("회사명 입력 (예: 삼성, 애플, 테슬라)", label_visibility="collapsed")
+with col2:
+    search_btn = st.button("검색하기", use_container_width=True)
 
-if st.button("검색하기"):
-    if company_name:
-        with st.spinner('회사를 찾는 중...'):
-            results = []
-            query = company_name.strip()
-            
-            # 1) 한국 주식 검색 (FinanceDataReader)
-            if not krx_df.empty:
-                # '삼성'만 입력해도 '삼성전자', '삼성화재' 등 모두 검색
-                matched_kr = krx_df[krx_df['Name'].str.contains(query, case=False, na=False)]
-                for _, row in matched_kr.iterrows():
-                    suffix = ".KS" if row['Market'] == 'KOSPI' else ".KQ"
-                    results.append({
-                        'symbol': f"{row['Code']}{suffix}",
-                        'name': row['Name'],
-                        'exchange': row['Market'],
-                        'type': 'KR'
-                    })
-            
-            # 2) 미국/글로벌 주식 검색 (yfinance)
-            try:
-                search = yf.Search(query, max_results=10)
-                for q in search.quotes:
-                    if q.get('quoteType') == 'EQUITY':
-                        symbol = q.get('symbol')
-                        # 중복 방지
-                        if not any(r['symbol'] == symbol for r in results):
-                            results.append({
-                                'symbol': symbol,
-                                'name': q.get('shortname', q.get('longname', '이름 없음')),
-                                'exchange': q.get('exchange', '거래소 정보 없음'),
-                                'type': 'US'
-                            })
-            except Exception:
-                pass 
-            
-            # 3) 검색 결과 정렬 (검색어로 시작하는 이름 우선, 이름 짧은 순)
-            def sort_key(item):
-                name_lower = item['name'].lower()
-                query_lower = query.lower()
-                starts_with = 0 if name_lower.startswith(query_lower) else 1
-                return (starts_with, len(name_lower))
-            
-            results.sort(key=sort_key)
-            
-            st.session_state.search_results = results
-            st.session_state.selected_ticker = None 
-    else:
-        st.warning("회사명을 입력해주세요.")
+if search_btn and company_name:
+    with st.spinner('기업을 찾는 중...'):
+        results = []
+        query = company_name.strip()
+        
+        # 국내 주식 검색
+        if not krx_df.empty:
+            matched_kr = krx_df[krx_df['Name'].str.contains(query, case=False, na=False)]
+            for _, row in matched_kr.iterrows():
+                suffix = ".KS" if row['Market'] == 'KOSPI' else ".KQ"
+                results.append({'symbol': f"{row['Code']}{suffix}", 'name': row['Name'], 'exchange': row['Market']})
+        
+        # 해외 주식 검색
+        try:
+            search = yf.Search(query, max_results=10)
+            for q in search.quotes:
+                if q.get('quoteType') == 'EQUITY':
+                    if not any(r['symbol'] == q.get('symbol') for r in results):
+                        results.append({'symbol': q.get('symbol'), 'name': q.get('shortname', q.get('longname', '이름 없음')), 'exchange': q.get('exchange', '거래소 정보 없음')})
+        except Exception:
+            pass 
+        
+        results.sort(key=lambda x: (0 if x['name'].lower().startswith(query.lower()) else 1, len(x['name'])))
+        st.session_state.search_results = results
+        st.session_state.selected_ticker = None 
 
-# --- 2. 검색 결과 표시 및 선택 ---
+# --- 2. 종목 선택 ---
 if st.session_state.search_results:
-    st.write(f"**검색 결과 {len(st.session_state.search_results)}건**")
-    
-    options = [
-        f"{r['name']} ({r['symbol']}) [{r['exchange']}]" 
-        for r in st.session_state.search_results
-    ]
-    
-    selected_option = st.selectbox("분석할 회사를 선택하세요:", options)
-    
+    options = [f"{r['name']} ({r['symbol']}) [{r['exchange']}]" for r in st.session_state.search_results]
+    selected_option = st.selectbox("분석할 종목을 선택하세요:", options)
     if selected_option:
         match = re.search(r'\((.*?)\)', selected_option)
         if match:
             st.session_state.selected_ticker = match.group(1)
-            st.success(f"✅ 선택된 종목 코드: **{st.session_state.selected_ticker}**")
+            st.divider()
 elif company_name and not st.session_state.search_results:
-    st.info("검색 결과가 없습니다. 회사명을 다시 확인해주세요.")
+    st.info("검색 결과가 없습니다.")
 
-st.divider()
-
-# --- 3. 분석 탭 ---
+# --- 3. 종합 리포트 출력 영역 ---
 if st.session_state.selected_ticker:
     ticker = st.session_state.selected_ticker
     
-    tab1, tab2 = st.tabs(["📉 추세전환 분석", "💰 재무정보 조회"])
-    
-    # [탭 1] 추세전환
-    with tab1:
-        if st.button("추세전환 확인", key="btn_price"):
-            with st.spinner('데이터 로딩 중...'):
-                # MultiIndex 오류 해결을 위한 옵션 추가
-                df = yf.download(ticker, period="1y", progress=False, multi_level_index=False)
+    with st.spinner('종합 분석 데이터를 불러오는 중입니다... (약 5~10초 소요)'):
+        stock = yf.Ticker(ticker)
+        info = stock.info
+        
+        # 데이터 수집
+        try:
+            income_annual = stock.income_stmt
+            income_quarter = stock.quarterly_income_stmt
+        except:
+            income_annual, income_quarter = pd.DataFrame(), pd.DataFrame()
+            
+        try:
+            price_df = yf.download(ticker, period="1y", progress=False, multi_level_index=False)
+            if isinstance(price_df, pd.Series): price_df = price_df.to_frame()
+        except:
+            price_df = pd.DataFrame()
+
+        # --- 데이터 분석 로직 ---
+        # 재무 데이터 추출
+        rev_annual = income_annual.loc['Total Revenue'].dropna().iloc[::-1] if not income_annual.empty and 'Total Revenue' in income_annual.index else pd.Series()
+        op_annual = income_annual.loc['Operating Income'].dropna().iloc[::-1] if not income_annual.empty and 'Operating Income' in income_annual.index else pd.Series()
+        net_annual = income_annual.loc['Net Income'].dropna().iloc[::-1] if not income_annual.empty and 'Net Income' in income_annual.index else pd.Series()
+        
+        rev_q = income_quarter.loc['Total Revenue'].dropna().iloc[::-1] if not income_quarter.empty and 'Total Revenue' in income_quarter.index else pd.Series()
+        op_q = income_quarter.loc['Operating Income'].dropna().iloc[::-1] if not income_quarter.empty and 'Operating Income' in income_quarter.index else pd.Series()
+
+        # 주가 추세 (골든크로스)
+        is_golden_cross = False
+        if not price_df.empty and len(price_df) > 20:
+            price_df['MA5'] = price_df['Close'].rolling(window=5).mean()
+            price_df['MA20'] = price_df['Close'].rolling(window=20).mean()
+            latest = price_df.iloc[-1]
+            is_golden_cross = latest['MA5'] > latest['MA20']
+
+        # --- 12개 항목 화면 출력 ---
+        st.header(f"📊 {info.get('longName', ticker)} ({ticker}) 종합 분석 리포트")
+        
+        # 1. 기업 개요 및 핵심 사업
+        st.subheader("1. 기업 개요 및 핵심 사업")
+        st.write(f"**섹터/산업:** {info.get('sector', '정보 없음')} / {info.get('industry', '정보 없음')}")
+        st.write(f"**주요 사업 요약:** {info.get('longBusinessSummary', '요약 정보가 없습니다.')[:500]}...")
+        st.write(f"**시가총액:** {format_number(info.get('marketCap'))}")
+        
+        # 2. 최근 실적 변화
+        st.subheader("2. 최근 실적 변화")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.write("**연간 매출 및 영업이익 추이**")
+            if not rev_annual.empty:
+                df_fin = pd.DataFrame({'매출': rev_annual, '영업이익': op_annual})
+                st.bar_chart(df_fin)
+            else:
+                st.info("연간 데이터 부족")
+        with c2:
+            st.write("**최근 분기 실적 추이 (매출/영업이익)**")
+            if not rev_q.empty:
+                df_q = pd.DataFrame({'분기매출': rev_q, '분기영업이익': op_q})
+                st.bar_chart(df_q)
+            else:
+                st.info("분기 데이터 부족")
                 
-                if df.empty:
-                    st.error("주가 데이터가 없습니다.")
-                else:
-                    if isinstance(df, pd.Series):
-                        df = df.to_frame()
-                    
-                    if 'Close' not in df.columns:
-                        st.error("데이터 형식이 올바르지 않습니다. (Close 컬럼 없음)")
-                    else:
-                        df['MA5'] = df['Close'].rolling(window=5).mean()
-                        df['MA20'] = df['Close'].rolling(window=20).mean()
-                        
-                        latest_close = df['Close'].iloc[-1]
-                        latest_ma5 = df['MA5'].iloc[-1]
-                        latest_ma20 = df['MA20'].iloc[-1]
-                        
-                        st.write(f"현재가: **{latest_close:,.2f}**")
-                        
-                        if latest_ma5 > latest_ma20:
-                            st.success("✅ 현재 상승 추세입니다. (5일선 > 20일선)")
-                        else:
-                            st.warning("⚠️ 현재 하락 추세입니다. (5일선 < 20일선)")
-                        
-                        chart_df = df[['Close', 'MA5', 'MA20']].dropna()
-                        if not chart_df.empty:
-                            st.line_chart(chart_df)
-                        else:
-                            st.info("차트를 그릴 데이터가 부족합니다.")
-
-    # [탭 2] 재무정보
-    with tab2:
-        if st.button("재무정보 조회", key="btn_fin"):
-            with st.spinner('재무제표 불러오는 중...'):
-                stock = yf.Ticker(ticker)
-                income = stock.income_stmt
-                
-                if income.empty:
-                    st.error("재무 데이터를 가져올 수 없습니다.")
-                else:
-                    st.write("**📈 매출 및 이익 추이 (최근 연간 기준)**")
-                    try:
-                        rev = income.loc['Total Revenue'].dropna().iloc[::-1].head(4)
-                        op = income.loc['Operating Income'].dropna().iloc[::-1].head(4)
-                        net = income.loc['Net Income'].dropna().iloc[::-1].head(4)
-                        
-                        df_fin = pd.DataFrame({
-                            '매출액': rev,
-                            '영업이익': op,
-                            '순이익': net
-                        })
-                        st.dataframe(df_fin, use_container_width=True)
-                        st.bar_chart(df_fin)
-                    except KeyError:
-                        st.warning("손익계산서 항목을 일부 불러오지 못했습니다.")
-
-                    st.write("**📊 주요 재무 비율 (최근 연도)**")
-                    try:
-                        latest_rev = rev.iloc[0]
-                        latest_op = op.iloc[0]
-                        latest_net = net.iloc[0]
-                        
-                        growth_rate = ((latest_rev - rev.iloc[1]) / abs(rev.iloc[1])) * 100 if len(rev) >= 2 and rev.iloc[1] != 0 else 0
-                        op_margin = (latest_op / latest_rev) * 100 if latest_rev != 0 else 0
-                        net_margin = (latest_net / latest_rev) * 100 if latest_rev != 0 else 0
-
-                        col1, col2, col3 = st.columns(3)
-                        col1.metric("매출 성장률 (YoY)", f"{growth_rate:.1f}%")
-                        col2.metric("영업이익률", f"{op_margin:.1f}%")
-                        col3.metric("순이익률", f"{net_margin:.1f}%")
-                    except Exception:
-                        st.info("일부 재무 비율을 계산할 수 없습니다.")
+        # 3. 실적 개선의 핵심 원인 (데이터 기반 추론)
+        st.subheader("3. 실적 개선의 핵심 원인 (정량적 추론)")
+        if len(rev_annual) >= 2 and len(op_annual) >= 2:
+            rev_growth = (rev_annual.iloc[-1] - rev_annual.iloc[-2]) / abs(rev_annual.iloc[-2]) * 100
+            op_margin = (op_annual.iloc[-1] / rev_annual.iloc[-1]) * 100 if rev_annual.iloc[-1] else 0
+            st.write(f"- 최근 매출 성장률: **{rev_growth:.1f}%** / 영업이익률: **{op_margin:.1f}%**")
+            if rev_growth > 10: st.success("매출 외형이 큰 폭으로 성장하며 수요 회복세가 뚜렷합니다.")
+            if op_margin > 10: st.success("영업이익률이 두 자릿수를 기록하며 수익성 개선이 확인됩니다.")
+        else:
+            st.info("실적 추이를 계산할 데이터가 부족합니다.")
+            
+        # 4. 신규 사업과 성장 동력 (요약 정보 기반)
+        st.subheader("4. 신규 사업과 성장 동력")
+        summary = info.get('longBusinessSummary', '')
+        if summary:
+            st.write(f"기업 개요를 바탕으로 유추한 성장 동력: {info.get('industry', '')} 산업 내 신규 기술 도입 및 시장 확장 가능성.")
+        else:
+            st.write("상세 사업 설명이 부족하여 신규 성장 동력 분석이 제한됩니다.")
+            
+        # 5. 산업 환경 및 경쟁력
+        st.subheader("5. 산업 환경 및 경쟁력")
+        st.write(f"- **산업 성장 전망:** {info.get('industry', '해당 산업')} 내 경쟁 심화 및 기술 변화 모니터링 필요")
+        st.write(f"- **기업 경쟁력 지표:** ROE(자기자본이익률) {info.get('returnOnEquity', 0)*100:.1f}% / 마진 {info.get('profitMargins', 0)*100:.1f}%")
+        
+        # 6. 재무 안정성과 위험 요인
+        st.subheader("6. 재무 안정성과 위험 요인")
+        debt_to_equity = info.get('debtToEquity', 0)
+        current_ratio = info.get('currentRatio', 0)
+        st.write(f"- **부채비율:** {debt_to_equity:.1f}% (낮을수록 안정적)")
+        st.write(f"- **유동비율:** {current_ratio:.2f} (1.5 이상이면 양호)")
+        if debt_to_equity > 150: st.warning("부채비율이 다소 높아 재무 위험 관리가 필요합니다.")
+        
+        # 7. 밸류에이션
+        st.subheader("7. 밸류에이션 (Valuation)")
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric("PER", f"{info.get('trailingPE', 0):.2f}" if info.get('trailingPE') else "-")
+        v2.metric("PBR", f"{info.get('priceToBook', 0):.2f}" if info.get('priceToBook') else "-")
+        v3.metric("PSR", f"{info.get('priceToSalesTrailing12Months', 0):.2f}" if info.get('priceToSalesTrailing12Months') else "-")
+        v4.metric("EV/EBITDA", f"{info.get('enterpriseToEbitda', 0):.2f}" if info.get('enterpriseToEbitda') else "-")
+        
+        # 8. 추세전환 단계
+        st.subheader("8. 추세전환 단계")
+        stage = "판단 불가"
+        if is_golden_cross:
+            if len(rev_q) >= 2 and rev_q.iloc[-1] > rev_q.iloc[-2]:
+                stage = "4단계: 실적 개선 가속화"
+            else:
+                stage = "3단계: 실적 회복 및 사업 변화 확인"
+        else:
+            if len(rev_q) >= 2 and rev_q.iloc[-1] > rev_q.iloc[-2]:
+                stage = "2단계: 실적 바닥 형성 징후"
+            else:
+                stage = "1단계: 실적 악화 지속 또는 횡보"
+        st.info(f"**현재 단계:** {stage}")
+        
+        # 9. 종합 점수와 평가 근거
+        st.subheader("9. 종합 점수와 평가 근거")
+        score = 0
+        score += 30 if is_golden_cross else 0
+        if len(rev_annual) >= 2 and rev_annual.iloc[-1] > rev_annual.iloc[-2]: score += 20
+        if debt_to_equity < 100: score += 20
+        if 0 < info.get('returnOnEquity', 0) < 1: score += 30
+        
+        st.progress(score / 100)
+        st.write(f"**총점: {score}점 / 100점**")
+        
+        # 10. 향후 확인해야 할 지표
+        st.subheader("10. 향후 확인해야 할 지표")
+        st.write("- 다음 분기 실적 발표 시 매출 성장률(YoY) 및 영업이익률 유지 여부")
+        st.write("- 신규 수주 및 시장 점유율 변화")
+        
+        # 11. 투자 판단을 무효화할 조건
+        st.subheader("11. 투자 판단을 무효화할 조건")
+        st.write("- 골든크로스 붕괴 (5일선이 20일선을 다시 하향 돌파)")
+        st.write("- 분기 영업이익이 전년 동기 대비 적자로 전환될 경우")
+        
+        # 12. 최종 결론
+        st.subheader("12. 최종 결론")
+        if score >= 60:
+            st.success("✅ **긍정적:** 주가 추세전환 신호와 재무 개선이 동반되고 있어 추세 상승 가능성이 높습니다.")
+        else:
+            st.warning("⚠️ **중립/부정:** 주가 흐름은 개선되었으나, 펀더멘털(재무)의 추가 확인이 필요합니다.")
+            
 else:
-    st.info("👆 먼저 회사를 검색하고 선택해주세요.")
+    st.info("👆 먼저 기업을 검색하고 선택하시면 12개 항목의 종합 리포트가 나타납니다.")
