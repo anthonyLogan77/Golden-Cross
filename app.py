@@ -3,6 +3,8 @@ import yfinance as yf
 import pandas as pd
 import FinanceDataReader as fdr
 import re
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 # --- 0. 페이지 설정 및 타이틀 ---
 st.set_page_config(page_title="Golden Cross", layout="wide")
@@ -16,7 +18,6 @@ if 'search_results' not in st.session_state:
     st.session_state.search_results = []
 
 # --- 1. 추천 종목 데이터 (섹터별 우량 배당주) ---
-# 2026년 기준 배당수익률 및 재무 안정성이 우수한 국내 대표 우량주 리스트
 RECOMMENDED_STOCKS = {
     "금융/증권": [
         {"name": "삼성증권", "code": "016360.KS"},
@@ -70,21 +71,28 @@ def format_number(num):
             return f"{num:,.0f}"
     return str(num)
 
+def calculate_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.where(delta > 0, 0).rolling(window=period).mean()
+    loss = -delta.where(delta < 0, 0).rolling(window=period).mean()
+    rs = gain / loss
+    rsi = 100 - (100 / (1 + rs))
+    return rsi
+
 krx_df = load_korean_stocks()
 
-# --- 3. 추천 종목 섹션 (검색창 아래) ---
+# --- 3. 추천 종목 섹션 ---
 st.subheader("⭐ 현재 추천 우량 배당주")
 st.write("업종 섹터를 선택하면 해당 섹터의 대표 우량주를 확인할 수 있습니다. 종목을 클릭하면 바로 분석이 시작됩니다.")
 
 sector = st.selectbox("업종 섹터 선택", list(RECOMMENDED_STOCKS.keys()))
 
-# 선택된 섹터의 종목들을 가로로 나열
 cols = st.columns(len(RECOMMENDED_STOCKS[sector]))
 for idx, stock in enumerate(RECOMMENDED_STOCKS[sector]):
     with cols[idx]:
         if st.button(stock["name"], key=f"rec_{stock['code']}", use_container_width=True):
             st.session_state.selected_ticker = stock["code"]
-            st.session_state.search_results = [] # 검색 결과 초기화
+            st.session_state.search_results = []
             st.rerun()
 
 st.divider()
@@ -98,14 +106,12 @@ if st.button("검색하기") and company_name:
         results = []
         query = company_name.strip()
         
-        # 국내 주식 검색
         if not krx_df.empty:
             matched_kr = krx_df[krx_df['Name'].str.contains(query, case=False, na=False)]
             for _, row in matched_kr.iterrows():
                 suffix = ".KS" if row['Market'] == 'KOSPI' else ".KQ"
                 results.append({'symbol': f"{row['Code']}{suffix}", 'name': row['Name'], 'exchange': row['Market']})
         
-        # 검색어로 시작하는 이름 우선 정렬
         results.sort(key=lambda x: (0 if x['name'].lower().startswith(query.lower()) else 1, len(x['name'])))
         st.session_state.search_results = results
         st.session_state.selected_ticker = None 
@@ -128,7 +134,7 @@ if st.session_state.selected_ticker:
         stock = yf.Ticker(ticker)
         info = stock.info
         
-        # 데이터 수집
+        # 데이터 수집 (차트를 위해 2년치 데이터 수집)
         try:
             income_annual = stock.income_stmt
             income_quarter = stock.quarterly_income_stmt
@@ -136,7 +142,7 @@ if st.session_state.selected_ticker:
             income_annual, income_quarter = pd.DataFrame(), pd.DataFrame()
             
         try:
-            price_df = yf.download(ticker, period="1y", progress=False, multi_level_index=False)
+            price_df = yf.download(ticker, period="2y", progress=False, multi_level_index=False)
             if isinstance(price_df, pd.Series): price_df = price_df.to_frame()
         except:
             price_df = pd.DataFrame()
@@ -149,17 +155,66 @@ if st.session_state.selected_ticker:
         rev_q = income_quarter.loc['Total Revenue'].dropna().iloc[::-1] if not income_quarter.empty and 'Total Revenue' in income_quarter.index else pd.Series()
         op_q = income_quarter.loc['Operating Income'].dropna().iloc[::-1] if not income_quarter.empty and 'Operating Income' in income_quarter.index else pd.Series()
 
-        # 주가 추세 (골든크로스)
+        # 주가 추세 (골든크로스) 및 지표 계산
         is_golden_cross = False
+        latest_rsi = 50
         if not price_df.empty and len(price_df) > 20:
             price_df['MA5'] = price_df['Close'].rolling(window=5).mean()
             price_df['MA20'] = price_df['Close'].rolling(window=20).mean()
+            price_df['MA60'] = price_df['Close'].rolling(window=60).mean()
+            price_df['MA120'] = price_df['Close'].rolling(window=120).mean()
+            price_df['RSI'] = calculate_rsi(price_df['Close'])
+            
             latest = price_df.iloc[-1]
             is_golden_cross = latest['MA5'] > latest['MA20']
+            latest_rsi = latest['RSI']
 
-        # --- 12개 항목 화면 출력 ---
+        # --- 화면 출력 시작 ---
         st.header(f"📊 {info.get('longName', ticker)} ({ticker}) 종합 분석 리포트")
         
+        # 📉 [추가된 차트 섹션] 기술적 분석 차트
+        st.subheader("📉 기술적 분석 차트 (가격/이동평균선/RSI)")
+        if not price_df.empty:
+            # 서브플롯 생성 (위: 주가+이평선, 아래: RSI)
+            fig = make_subplots(rows=2, cols=1, shared_xaxes=True, 
+                                vertical_spacing=0.03, row_heights=[0.7, 0.3],
+                                subplot_titles=("가격 및 이동평균선", "RSI (14일)"))
+            
+            # 1. 캔들스틱 차트
+            fig.add_trace(go.Candlestick(x=price_df.index,
+                                         open=price_df['Open'], high=price_df['High'],
+                                         low=price_df['Low'], close=price_df['Close'],
+                                         name="주가"), row=1, col=1)
+            
+            # 2. 이동평균선 추가
+            fig.add_trace(go.Scatter(x=price_df.index, y=price_df['MA5'], line=dict(color='blue', width=1), name="5일선"), row=1, col=1)
+            fig.add_trace(go.Scatter(x=price_df.index, y=price_df['MA20'], line=dict(color='orange', width=1.5), name="20일선"), row=1, col=1)
+            fig.add_trace(go.Scatter(x=price_df.index, y=price_df['MA60'], line=dict(color='green', width=1), name="60일선"), row=1, col=1)
+            fig.add_trace(go.Scatter(x=price_df.index, y=price_df['MA120'], line=dict(color='red', width=1), name="120일선"), row=1, col=1)
+            
+            # 3. RSI 차트 추가
+            fig.add_trace(go.Scatter(x=price_df.index, y=price_df['RSI'], line=dict(color='purple', width=1.5), name="RSI"), row=2, col=1)
+            
+            # 4. RSI 기준선 (30, 70) 추가
+            fig.add_hline(y=70, line_dash="dash", line_color="red", row=2, col=1, annotation_text="과매수(70)")
+            fig.add_hline(y=30, line_dash="dash", line_color="blue", row=2, col=1, annotation_text="과매도(30)")
+            
+            # 5. 레이아웃 설정
+            fig.update_layout(
+                height=600,
+                xaxis_rangeslider_visible=False,
+                margin=dict(l=20, r=20, t=40, b=20),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+            )
+            fig.update_yaxes(title_text="가격", row=1, col=1)
+            fig.update_yaxes(title_text="RSI", range=[0, 100], row=2, col=1)
+            
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("차트를 그릴 주가 데이터가 부족합니다.")
+
+        st.divider()
+
         # 1. 기업 개요 및 핵심 사업
         st.subheader("1. 기업 개요 및 핵심 사업")
         st.write(f"**섹터/산업:** {info.get('sector', '정보 없음')} / {info.get('industry', '정보 없음')}")
@@ -184,7 +239,7 @@ if st.session_state.selected_ticker:
             else:
                 st.info("분기 데이터 부족")
                 
-        # 3. 실적 개선의 핵심 원인 (정량적 추론)
+        # 3. 실적 개선의 핵심 원인
         st.subheader("3. 실적 개선의 핵심 원인 (정량적 추론)")
         if len(rev_annual) >= 2 and len(op_annual) >= 2:
             rev_growth = (rev_annual.iloc[-1] - rev_annual.iloc[-2]) / abs(rev_annual.iloc[-2]) * 100 if rev_annual.iloc[-2] != 0 else 0
@@ -237,7 +292,7 @@ if st.session_state.selected_ticker:
                 stage = "2단계: 실적 바닥 형성 징후"
             else:
                 stage = "1단계: 실적 악화 지속 또는 횡보"
-        st.info(f"**현재 단계:** {stage}")
+        st.info(f"**현재 단계:** {stage} (현재 RSI: {latest_rsi:.1f})")
         
         # 9. 종합 점수와 평가 근거
         st.subheader("9. 종합 점수와 평가 근거")
@@ -254,6 +309,8 @@ if st.session_state.selected_ticker:
         st.subheader("10. 향후 확인해야 할 지표")
         st.write("- 다음 분기 실적 발표 시 매출 성장률(YoY) 및 영업이익률 유지 여부")
         st.write("- 신규 수주 및 시장 점유율 변화")
+        if latest_rsi < 30:
+            st.write("- **기술적 지표:** RSI가 30 이하(과매도)를 벗어나 반등하는지 확인 (분할 매수 기회)")
         
         # 11. 투자 판단을 무효화할 조건
         st.subheader("11. 투자 판단을 무효화할 조건")
