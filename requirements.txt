@@ -2,3 +2,4 @@ streamlit
 yfinance
 pandas
 finance-datareader
+plotly
