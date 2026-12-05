@@ -4,18 +4,53 @@ import pandas as pd
 import FinanceDataReader as fdr
 import re
 
-# --- 0. 페이지 설정 ---
+# --- 0. 페이지 설정 및 타이틀 ---
 st.set_page_config(page_title="Golden Cross", layout="wide")
 st.title("📈 Golden Cross")
-st.caption("주가 추세전환 및 기업 펀더멘털 종합 분석 스크리너")
+st.caption("국내 우량 배당주 스윙 투자 및 기업 펀더멘털 종합 분석")
 
 # 세션 상태 초기화
-if 'search_results' not in st.session_state:
-    st.session_state.search_results = []
 if 'selected_ticker' not in st.session_state:
     st.session_state.selected_ticker = None
+if 'search_results' not in st.session_state:
+    st.session_state.search_results = []
 
-# --- 유틸리티 함수 ---
+# --- 1. 추천 종목 데이터 (섹터별 우량 배당주) ---
+# 2026년 기준 배당수익률 및 재무 안정성이 우수한 국내 대표 우량주 리스트
+RECOMMENDED_STOCKS = {
+    "금융/증권": [
+        {"name": "삼성증권", "code": "016360.KS"},
+        {"name": "NH투자증권", "code": "005940.KS"},
+        {"name": "키움증권", "code": "039490.KS"},
+        {"name": "한국금융지주", "code": "071050.KS"},
+    ],
+    "식품/음료": [
+        {"name": "KT&G", "code": "033780.KS"},
+        {"name": "하이트진로", "code": "000080.KS"},
+        {"name": "대상", "code": "001680.KS"},
+        {"name": "빙그레", "code": "005180.KS"},
+        {"name": "오리온홀딩스", "code": "001800.KS"},
+    ],
+    "자동차": [
+        {"name": "현대차", "code": "005380.KS"},
+        {"name": "기아", "code": "000270.KS"},
+    ],
+    "반도체/IT": [
+        {"name": "삼성전자", "code": "005930.KS"},
+        {"name": "SK하이닉스", "code": "000660.KS"},
+    ],
+    "산업재/소재": [
+        {"name": "포스코인터내셔널", "code": "047050.KS"},
+        {"name": "한일시멘트", "code": "300720.KS"},
+        {"name": "TKG휴켐스", "code": "069260.KS"},
+    ],
+    "통신": [
+        {"name": "SK텔레콤", "code": "017670.KS"},
+        {"name": "KT", "code": "030200.KS"},
+    ],
+}
+
+# --- 2. 유틸리티 함수 ---
 @st.cache_data(ttl=3600)
 def load_korean_stocks():
     try:
@@ -37,15 +72,28 @@ def format_number(num):
 
 krx_df = load_korean_stocks()
 
-# --- 1. 검색창 ---
-st.subheader("🔍 기업 검색")
-col1, col2 = st.columns([3, 1])
-with col1:
-    company_name = st.text_input("회사명 입력 (예: 삼성, 애플, 테슬라)", label_visibility="collapsed")
-with col2:
-    search_btn = st.button("검색하기", use_container_width=True)
+# --- 3. 추천 종목 섹션 (검색창 아래) ---
+st.subheader("⭐ 현재 추천 우량 배당주")
+st.write("업종 섹터를 선택하면 해당 섹터의 대표 우량주를 확인할 수 있습니다. 종목을 클릭하면 바로 분석이 시작됩니다.")
 
-if search_btn and company_name:
+sector = st.selectbox("업종 섹터 선택", list(RECOMMENDED_STOCKS.keys()))
+
+# 선택된 섹터의 종목들을 가로로 나열
+cols = st.columns(len(RECOMMENDED_STOCKS[sector]))
+for idx, stock in enumerate(RECOMMENDED_STOCKS[sector]):
+    with cols[idx]:
+        if st.button(stock["name"], key=f"rec_{stock['code']}", use_container_width=True):
+            st.session_state.selected_ticker = stock["code"]
+            st.session_state.search_results = [] # 검색 결과 초기화
+            st.rerun()
+
+st.divider()
+
+# --- 4. 기업 검색 섹션 ---
+st.subheader("🔍 기업 직접 검색")
+company_name = st.text_input("회사명 입력 (예: 삼성, 현대, KT)", label_visibility="collapsed")
+
+if st.button("검색하기") and company_name:
     with st.spinner('기업을 찾는 중...'):
         results = []
         query = company_name.strip()
@@ -57,37 +105,26 @@ if search_btn and company_name:
                 suffix = ".KS" if row['Market'] == 'KOSPI' else ".KQ"
                 results.append({'symbol': f"{row['Code']}{suffix}", 'name': row['Name'], 'exchange': row['Market']})
         
-        # 해외 주식 검색
-        try:
-            search = yf.Search(query, max_results=10)
-            for q in search.quotes:
-                if q.get('quoteType') == 'EQUITY':
-                    if not any(r['symbol'] == q.get('symbol') for r in results):
-                        results.append({'symbol': q.get('symbol'), 'name': q.get('shortname', q.get('longname', '이름 없음')), 'exchange': q.get('exchange', '거래소 정보 없음')})
-        except Exception:
-            pass 
-        
+        # 검색어로 시작하는 이름 우선 정렬
         results.sort(key=lambda x: (0 if x['name'].lower().startswith(query.lower()) else 1, len(x['name'])))
         st.session_state.search_results = results
         st.session_state.selected_ticker = None 
 
-# --- 2. 종목 선택 ---
 if st.session_state.search_results:
     options = [f"{r['name']} ({r['symbol']}) [{r['exchange']}]" for r in st.session_state.search_results]
-    selected_option = st.selectbox("분석할 종목을 선택하세요:", options)
+    selected_option = st.selectbox("검색 결과에서 종목을 선택하세요:", options)
     if selected_option:
         match = re.search(r'\((.*?)\)', selected_option)
         if match:
             st.session_state.selected_ticker = match.group(1)
-            st.divider()
-elif company_name and not st.session_state.search_results:
-    st.info("검색 결과가 없습니다.")
 
-# --- 3. 종합 리포트 출력 영역 ---
+st.divider()
+
+# --- 5. 12개 항목 종합 분석 리포트 출력 ---
 if st.session_state.selected_ticker:
     ticker = st.session_state.selected_ticker
     
-    with st.spinner('종합 분석 데이터를 불러오는 중입니다... (약 5~10초 소요)'):
+    with st.spinner('종합 분석 데이터를 불러오는 중입니다...'):
         stock = yf.Ticker(ticker)
         info = stock.info
         
@@ -104,7 +141,6 @@ if st.session_state.selected_ticker:
         except:
             price_df = pd.DataFrame()
 
-        # --- 데이터 분석 로직 ---
         # 재무 데이터 추출
         rev_annual = income_annual.loc['Total Revenue'].dropna().iloc[::-1] if not income_annual.empty and 'Total Revenue' in income_annual.index else pd.Series()
         op_annual = income_annual.loc['Operating Income'].dropna().iloc[::-1] if not income_annual.empty and 'Operating Income' in income_annual.index else pd.Series()
@@ -148,18 +184,18 @@ if st.session_state.selected_ticker:
             else:
                 st.info("분기 데이터 부족")
                 
-        # 3. 실적 개선의 핵심 원인 (데이터 기반 추론)
+        # 3. 실적 개선의 핵심 원인 (정량적 추론)
         st.subheader("3. 실적 개선의 핵심 원인 (정량적 추론)")
         if len(rev_annual) >= 2 and len(op_annual) >= 2:
-            rev_growth = (rev_annual.iloc[-1] - rev_annual.iloc[-2]) / abs(rev_annual.iloc[-2]) * 100
-            op_margin = (op_annual.iloc[-1] / rev_annual.iloc[-1]) * 100 if rev_annual.iloc[-1] else 0
+            rev_growth = (rev_annual.iloc[-1] - rev_annual.iloc[-2]) / abs(rev_annual.iloc[-2]) * 100 if rev_annual.iloc[-2] != 0 else 0
+            op_margin = (op_annual.iloc[-1] / rev_annual.iloc[-1]) * 100 if rev_annual.iloc[-1] != 0 else 0
             st.write(f"- 최근 매출 성장률: **{rev_growth:.1f}%** / 영업이익률: **{op_margin:.1f}%**")
             if rev_growth > 10: st.success("매출 외형이 큰 폭으로 성장하며 수요 회복세가 뚜렷합니다.")
             if op_margin > 10: st.success("영업이익률이 두 자릿수를 기록하며 수익성 개선이 확인됩니다.")
         else:
             st.info("실적 추이를 계산할 데이터가 부족합니다.")
             
-        # 4. 신규 사업과 성장 동력 (요약 정보 기반)
+        # 4. 신규 사업과 성장 동력
         st.subheader("4. 신규 사업과 성장 동력")
         summary = info.get('longBusinessSummary', '')
         if summary:
@@ -232,4 +268,4 @@ if st.session_state.selected_ticker:
             st.warning("⚠️ **중립/부정:** 주가 흐름은 개선되었으나, 펀더멘털(재무)의 추가 확인이 필요합니다.")
             
 else:
-    st.info("👆 먼저 기업을 검색하고 선택하시면 12개 항목의 종합 리포트가 나타납니다.")
+    st.info("👆 추천 종목을 클릭하거나 기업을 검색하여 분석을 시작하세요.")
